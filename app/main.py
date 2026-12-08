@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import RedirectResponse
 
-from .db import get_conn, init_db
+from .db import get_conn, init_db, read_snapshot, write_transaction
 from .models import (
     ManuscriptDetailOut,
     ManuscriptIn,
@@ -65,47 +65,48 @@ def _separate_payload(payload: ManuscriptIn) -> dict[str, list[tuple[int, int, i
 @app.post("/manuscripts", response_model=ManuscriptOut, status_code=201, tags=["稿样"])
 def submit_manuscript(payload: ManuscriptIn, conn: sqlite3.Connection = Depends(get_conn)) -> Any:
     """改稿交稿：提交图层，返回稿号。"""
-    # IMMEDIATE 事务锁定写库，保证与并发签样的判定互不穿插。
-    conn.execute("BEGIN IMMEDIATE")
-    cur = conn.execute(
-        "INSERT INTO manuscripts (layer_count) VALUES (?)", (len(payload.layers),)
-    )
-    manuscript_id = int(cur.lastrowid)
-    conn.executemany(
-        """
-        INSERT INTO layers (manuscript_id, stack_index, x0, y0, x1, y1, color, knockout)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        [
-            (
-                manuscript_id,
-                index,
-                layer.x0,
-                layer.y0,
-                layer.x1,
-                layer.y1,
-                layer.color,
-                1 if layer.knockout else 0,
-            )
-            for index, layer in enumerate(payload.layers)
-        ],
-    )
+    # IMMEDIATE 事务锁定写库，保证与并发签样/改稿的判定互不穿插；
+    # 提交在处理函数线程内完成，失败则整体回滚。
+    with write_transaction(conn):
+        cur = conn.execute(
+            "INSERT INTO manuscripts (layer_count) VALUES (?)", (len(payload.layers),)
+        )
+        manuscript_id = int(cur.lastrowid)
+        conn.executemany(
+            """
+            INSERT INTO layers (manuscript_id, stack_index, x0, y0, x1, y1, color, knockout)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    manuscript_id,
+                    index,
+                    layer.x0,
+                    layer.y0,
+                    layer.x1,
+                    layer.y1,
+                    layer.color,
+                    1 if layer.knockout else 0,
+                )
+                for index, layer in enumerate(payload.layers)
+            ],
+        )
 
-    plates = _separate_payload(payload)
-    conn.executemany(
-        """
-        INSERT INTO plates (manuscript_id, color, rects_json, region_hash)
-        VALUES (?, ?, ?, ?)
-        """,
-        [
-            (manuscript_id, color, json.dumps(rects), region_hash(rects))
-            for color, rects in plates.items()
-        ],
-    )
-    row = conn.execute(
-        "SELECT manuscript_id, layer_count, created_at FROM manuscripts WHERE manuscript_id=?",
-        (manuscript_id,),
-    ).fetchone()
+        plates = _separate_payload(payload)
+        conn.executemany(
+            """
+            INSERT INTO plates (manuscript_id, color, rects_json, region_hash)
+            VALUES (?, ?, ?, ?)
+            """,
+            [
+                (manuscript_id, color, json.dumps(rects), region_hash(rects))
+                for color, rects in plates.items()
+            ],
+        )
+        row = conn.execute(
+            "SELECT manuscript_id, layer_count, created_at FROM manuscripts WHERE manuscript_id=?",
+            (manuscript_id,),
+        ).fetchone()
     return dict(row)
 
 
@@ -165,34 +166,40 @@ def _latest_approved_signoff(conn: sqlite3.Connection, color: str) -> sqlite3.Ro
 
 @app.get("/manuscripts/{manuscript_id}/plates", response_model=PlatesOut, tags=["分色"])
 def get_plates(manuscript_id: int, conn: sqlite3.Connection = Depends(get_conn)) -> Any:
-    """按现稿列出有墨的各色版，并判定是否沿用最近签过的版。"""
-    head = conn.execute(
-        "SELECT 1 FROM manuscripts WHERE manuscript_id=?", (manuscript_id,)
-    ).fetchone()
-    if head is None:
-        raise HTTPException(status_code=404, detail=f"稿号 {manuscript_id} 不存在")
+    """按现稿列出有墨的各色版，并判定是否沿用最近签过的版。
 
-    plate_rows = conn.execute(
-        "SELECT color, rects_json, region_hash FROM plates WHERE manuscript_id=? ORDER BY color",
-        (manuscript_id,),
-    ).fetchall()
+    稿样是否存在、该稿各色版、每色的最近有效签样，必须取自同一个已提交时点：
+    整个清单在一条只读事务（WAL 快照）内查询。这样并发签样/改稿无论何时提交，
+    本次查版都返回同一时点的一致结果，不会出现“同稿两个色版判定时点不同”的清单。
+    """
+    with read_snapshot(conn):
+        head = conn.execute(
+            "SELECT 1 FROM manuscripts WHERE manuscript_id=?", (manuscript_id,)
+        ).fetchone()
+        if head is None:
+            raise HTTPException(status_code=404, detail=f"稿号 {manuscript_id} 不存在")
 
-    plates: list[PlateOut] = []
-    for row in plate_rows:
-        signoff = _latest_approved_signoff(conn, row["color"])
-        reused = signoff is not None and signoff["region_hash"] == row["region_hash"]
-        plates.append(
-            PlateOut(
-                color=row["color"],
-                rects=json.loads(row["rects_json"]),
-                region_hash=row["region_hash"],
-                reused=reused,
-                source_signoff_id=signoff["signoff_id"] if reused else None,
-                source_manuscript_id=(
-                    signoff["proof_manuscript_id"] if reused else None
-                ),
+        plate_rows = conn.execute(
+            "SELECT color, rects_json, region_hash FROM plates WHERE manuscript_id=? ORDER BY color",
+            (manuscript_id,),
+        ).fetchall()
+
+        plates: list[PlateOut] = []
+        for row in plate_rows:
+            signoff = _latest_approved_signoff(conn, row["color"])
+            reused = signoff is not None and signoff["region_hash"] == row["region_hash"]
+            plates.append(
+                PlateOut(
+                    color=row["color"],
+                    rects=json.loads(row["rects_json"]),
+                    region_hash=row["region_hash"],
+                    reused=reused,
+                    source_signoff_id=signoff["signoff_id"] if reused else None,
+                    source_manuscript_id=(
+                        signoff["proof_manuscript_id"] if reused else None
+                    ),
+                )
             )
-        )
     return PlatesOut(manuscript_id=manuscript_id, plates=plates)
 
 
@@ -203,63 +210,63 @@ def post_signoff(payload: SignoffIn, conn: sqlite3.Connection = Depends(get_conn
     入账条件：该色须在打样稿与最新稿中都有墨，且两稿墨区完全相同；
     不满足则退回，保留原签样（退回记录留痕）。
     """
-    conn.execute("BEGIN IMMEDIATE")
+    # 判定与落库在同一写事务内完成，避免与并发改稿/签样互相穿插。
+    with write_transaction(conn):
+        proof = conn.execute(
+            "SELECT manuscript_id FROM manuscripts WHERE manuscript_id=?",
+            (payload.proof_manuscript_id,),
+        ).fetchone()
+        if proof is None:
+            raise HTTPException(
+                status_code=404, detail=f"打样稿号 {payload.proof_manuscript_id} 不存在"
+            )
 
-    proof = conn.execute(
-        "SELECT manuscript_id FROM manuscripts WHERE manuscript_id=?",
-        (payload.proof_manuscript_id,),
-    ).fetchone()
-    if proof is None:
-        raise HTTPException(
-            status_code=404, detail=f"打样稿号 {payload.proof_manuscript_id} 不存在"
-        )
-
-    proof_plate = conn.execute(
-        "SELECT region_hash FROM plates WHERE manuscript_id=? AND color=?",
-        (payload.proof_manuscript_id, payload.color),
-    ).fetchone()
-
-    current = conn.execute(
-        "SELECT manuscript_id FROM manuscripts ORDER BY manuscript_id DESC LIMIT 1"
-    ).fetchone()
-    current_plate = None
-    if current is not None:
-        current_plate = conn.execute(
+        proof_plate = conn.execute(
             "SELECT region_hash FROM plates WHERE manuscript_id=? AND color=?",
-            (current["manuscript_id"], payload.color),
+            (payload.proof_manuscript_id, payload.color),
         ).fetchone()
 
-    previous = _latest_approved_signoff(conn, payload.color)
+        current = conn.execute(
+            "SELECT manuscript_id FROM manuscripts ORDER BY manuscript_id DESC LIMIT 1"
+        ).fetchone()
+        current_plate = None
+        if current is not None:
+            current_plate = conn.execute(
+                "SELECT region_hash FROM plates WHERE manuscript_id=? AND color=?",
+                (current["manuscript_id"], payload.color),
+            ).fetchone()
 
-    if proof_plate is None:
-        status, reason = "returned", "该色在打样稿中无墨，不能入账，保留原签样"
-    elif current_plate is None:
-        status, reason = "returned", "该色在最新稿中无墨，不能入账，保留原签样"
-    elif proof_plate["region_hash"] != current_plate["region_hash"]:
-        status, reason = "returned", "打样稿与最新稿墨区不一致，不能入账，保留原签样"
-    else:
-        status, reason = "approved", "两稿均有墨且墨区完全相同，签样入账"
+        previous = _latest_approved_signoff(conn, payload.color)
 
-    cur = conn.execute(
-        """
-        INSERT INTO signoffs
-            (proof_manuscript_id, color, worker, status, reason,
-             region_hash, previous_signoff_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            payload.proof_manuscript_id,
-            payload.color,
-            payload.worker,
-            status,
-            reason,
-            proof_plate["region_hash"] if proof_plate is not None else None,
-            previous["signoff_id"] if previous is not None else None,
-        ),
-    )
-    row = conn.execute(
-        "SELECT * FROM signoffs WHERE signoff_id=?", (cur.lastrowid,)
-    ).fetchone()
+        if proof_plate is None:
+            status, reason = "returned", "该色在打样稿中无墨，不能入账，保留原签样"
+        elif current_plate is None:
+            status, reason = "returned", "该色在最新稿中无墨，不能入账，保留原签样"
+        elif proof_plate["region_hash"] != current_plate["region_hash"]:
+            status, reason = "returned", "打样稿与最新稿墨区不一致，不能入账，保留原签样"
+        else:
+            status, reason = "approved", "两稿均有墨且墨区完全相同，签样入账"
+
+        cur = conn.execute(
+            """
+            INSERT INTO signoffs
+                (proof_manuscript_id, color, worker, status, reason,
+                 region_hash, previous_signoff_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.proof_manuscript_id,
+                payload.color,
+                payload.worker,
+                status,
+                reason,
+                proof_plate["region_hash"] if proof_plate is not None else None,
+                previous["signoff_id"] if previous is not None else None,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM signoffs WHERE signoff_id=?", (cur.lastrowid,)
+        ).fetchone()
     return dict(row)
 
 
